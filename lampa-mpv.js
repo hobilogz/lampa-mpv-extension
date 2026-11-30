@@ -5,7 +5,9 @@
 
   const recentKey = 'desktop_torrent_resume';
   const fileKey = 'local_torrent_last_file';
+  const trackerKey = 'local_torrent_trackers';
   const sessions = new Map();
+  const launching = new Set();
   let list;
   let requestedPlayer;
   let listOnly = false;
@@ -13,6 +15,10 @@
   let autoOpen;
   let openingAutoTorrent = false;
   let detectedPlayer;
+  let nextLaunch;
+  let openingTrackers;
+  let openingSeason;
+  let torrentModal;
 
   const mediaKey = (movie) => {
     const title = movie && (movie.original_name || movie.original_title);
@@ -36,12 +42,77 @@
 
   function saveLast(hash, file) {
     if (!hash || file == null) return;
-    const all = read(fileKey);
+    saveReleaseValue(fileKey, hash, file);
+  }
+
+  function saveReleaseValue(storageKey, hash, value) {
+    const all = read(storageKey);
     delete all[hash];
-    all[hash] = file;
+    all[hash] = value;
     const keys = Object.keys(all);
     if (keys.length > 200) delete all[keys[0]];
-    Lampa.Storage.set(fileKey, all);
+    Lampa.Storage.set(storageKey, all);
+  }
+
+  function trackers(value) {
+    return String(value || '').split(/[,;]/).map((name) => {
+      const key = name.toLowerCase().trim().replace(/^https?:\/\//, '').replace(/^www\./, '').split(/[\s/([]/)[0];
+      if (/^(rutracker(?:\.(?:org|net))?|рутрекер)$/.test(key)) return 'rutracker';
+      return key;
+    }).filter(Boolean);
+  }
+
+  const releaseLink = (item) => item?.MagnetUri || item?.Link || '';
+  const releaseHash = (item) => identity(item?.hash) ||
+    identity(String(releaseLink(item)).match(/[?&]xt=urn:btih:([a-f0-9]{40})(?:&|$)/i)?.[1]);
+
+  function includesSeason(title, season) {
+    const range = title.match(/\bS(\d{1,2})\s*[-–]\s*S?(\d{1,2})(?!\d)/i) ||
+      title.match(/(?:сезон|season)\s*(\d{1,2})\s*[-–]\s*(\d{1,2})/i) ||
+      title.match(/(\d{1,2})\s*[-–]\s*(\d{1,2})\s*(?:сезон|season)/i);
+    if (range) return Number(range[1]) <= season && season <= Number(range[2]);
+    const one = title.match(/\bS(\d{1,2})(?:E\d|[^\da-z]|$)/i) ||
+      title.match(/(?:сезон|season)\s*:?\s*(\d{1,2})/i) ||
+      title.match(/(?:^|[^\d])(\d{1,2})\s*(?:сезон|season)/i) ||
+      title.match(/\b(\d{1,2})x\d{1,3}/i);
+    return Number(one?.[1]) === season;
+  }
+
+  function canContainFirstEpisode(title) {
+    const explicit = title.match(/\bS\d{1,2}E(\d{1,3})/i) ||
+      title.match(/\b\d{1,2}x(\d{1,3})/i) ||
+      title.match(/(?:серии?|episodes?)\s*:?\s*(\d{1,3})/i) ||
+      title.match(/[[(](\d{1,3})\s*(?:[–-]|из\b|of\b)/i) ||
+      title.match(/\b(\d{1,3})(?:\s*[-–]\s*\d{1,3})?\s+(?:серия|серии|episodes?)/i);
+    return !explicit || Number(explicit[1]) === 1;
+  }
+
+  function sameShow(title, movie) {
+    const words = (value) => ' ' + String(value || '').normalize('NFKC').toLowerCase()
+      .replace(/[^\p{L}\p{N}]+/gu, ' ').trim() + ' ';
+    const listing = words(title);
+    return [movie.original_name, movie.name, movie.original_title, movie.title]
+      .some((name) => name && listing.includes(words(name)));
+  }
+
+  function seasonPage(movie, season, generic = false) {
+    const opening = movie.original_name || movie.original_title || movie.name || movie.title || '';
+    const local = movie.name || movie.title || opening;
+    const suffix = generic ? '' : ' S' + String(season).padStart(2, '0');
+    const language = String(Lampa.Storage.field('parse_lang') || '');
+    return {
+      url: '', title: Lampa.Lang.translate('title_torrents'), component: 'torrents', movie, page: 1,
+      search: (language.startsWith('lg') ? local : opening) + suffix,
+      search_one: local + suffix, search_two: opening + suffix,
+    };
+  }
+
+  function findReleases(params) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve([]), 4000);
+      const finish = (value) => { clearTimeout(timer); resolve(Array.isArray(value?.Results) ? value.Results : []); };
+      try { Lampa.Parser.get(params, finish, () => finish(null)); } catch { finish(null); }
+    });
   }
 
   function playerPath() {
@@ -59,12 +130,21 @@
     const player = playerPath();
     detectedPlayer = player;
     if (!player) return;
+    const folders = [player.progress];
     try {
-      const response = await fetch(player.progress + 'protocol.json', {cache: 'no-store', credentials: 'omit'});
-      player.ready = response.ok && (await response.json()).version === 1;
+      const core = new URL(window.__lampaAssets?.js);
+      if (core.protocol === 'file:' && /\/Lampa\/lampa-core\/[\d.]+\/app\.js$/i.test(core.pathname)) {
+        folders.push(new URL('../../../mpv/lampa-progress/', core).href,
+          new URL('../../../mpv.net/lampa-progress/', core).href);
+      }
     } catch {
-      player.ready = false;
+      // A bundled core uses the portable player directory.
     }
+    const checks = await Promise.allSettled(folders.map(async (folder) => {
+      const response = await fetch(folder + 'protocol.json', {cache: 'no-store', credentials: 'omit'});
+      return response.ok && (await response.json()).version === 1 ? folder : null;
+    }));
+    player.folders = checks.flatMap((check) => check.status === 'fulfilled' && check.value ? [check.value] : []);
   }
 
   function torrentStream(data, hash, file) {
@@ -95,7 +175,7 @@
     const episode = Number(data.episode);
     if (!series || !Number.isInteger(episode) || episode < 1) return series || text(data.title);
 
-    const season = Number(data.season);
+    const season = Number(data.season) || 0;
     const number = Number.isInteger(season) && season > 0
       ? 'S' + String(season).padStart(2, '0') + 'E' + String(episode).padStart(2, '0')
       : Lampa.Lang.translate('torrent_serial_episode') + ' ' + episode;
@@ -110,13 +190,115 @@
     if (sessions.get(session.key) === session) sessions.delete(session.key);
   }
 
+  function nextEpisode(data, hash) {
+    const season = Number(data.season) || 0;
+    const episode = Number(data.episode);
+    if (!Number.isInteger(episode) || episode < 1 || !Array.isArray(data.playlist)) return null;
+    const index = data.playlist.findIndex((item) => fileIndex(item.id) === fileIndex(data.id));
+    if (index < 0) return null;
+    return data.playlist.slice(index + 1).find((item) => {
+      const nextSeason = Number(item.season) || 0;
+      const nextNumber = Number(item.episode);
+      if (identity(item.torrent_hash) !== hash || !Number.isInteger(nextNumber) || nextNumber < 1) return false;
+      if (nextSeason !== season || nextNumber !== episode + 1) return false;
+      const file = fileIndex(item.id);
+      return file && torrentStream(item, hash, file);
+    });
+  }
+
+  function seasonInfo(data, releaseList) {
+    const movie = data.card || releaseList?.params?.movie;
+    const season = Number(data.season);
+    const episode = Number(data.episode);
+    if (!movie || !Number.isInteger(season) || season < 1 || !Number.isInteger(episode) || episode < 1) return;
+    const seasons = Array.isArray(movie.seasons) ? movie.seasons : [];
+    const count = Number(seasons.find((item) => Number(item.season_number) === season)?.episode_count);
+    const info = releaseList?.params?.seasons?.[season]?.episodes;
+    const lastAired = movie.last_episode_to_air;
+    const knownLast = count > 0 ? count : Array.isArray(info) && info.length
+      ? Math.max(...info.map((item) => Number(item.episode_number) || 0))
+      : Number(lastAired?.season_number) === season && /^(?:ended|canceled|cancelled)$/i.test(movie.status)
+        ? Number(lastAired.episode_number) : 0;
+    if (episode !== knownLast) return;
+    const later = seasons.map((item) => Number(item.season_number)).filter((number) => number > season);
+    const total = Number(movie.number_of_seasons);
+    if (later.length || total > season) return {movie, season: later.length ? Math.min(...later) : season + 1};
+    if ((total === season || seasons.some((item) => Number(item.season_number) === season)) &&
+        /^(?:ended|canceled|cancelled)$/i.test(movie.status)) return {mode: 'end'};
+  }
+
+  async function seasonPlan(hash, info) {
+    if (info.mode === 'end') return info;
+    const {movie, season} = info;
+    const lookup = seasonPage(movie, season);
+    const broaderLookup = seasonPage(movie, season, true);
+    const fallback = {mode: 'source', movie, season};
+    const record = recent(movie);
+    const currentLink = identity(record?.torrent_hash) === hash ? record.link : '';
+    const [seasonReleases, broaderReleases] = await Promise.all([findReleases(lookup), findReleases(broaderLookup)]);
+    const releases = [...seasonReleases, ...broaderReleases];
+    let knownTrackers = read(trackerKey)[hash] || [];
+    if (!knownTrackers.length) {
+      const current = releases.find((item) => releaseHash(item) === hash || (currentLink && releaseLink(item) === currentLink));
+      knownTrackers = trackers(current?.Tracker);
+    }
+    if (!knownTrackers.length) return fallback;
+    const release = releases.filter((item) => {
+      const title = String(item.Title || item.title || '');
+      const link = releaseLink(item);
+      return /^(?:magnet:\?|https?:\/\/)/i.test(link) && link !== currentLink && releaseHash(item) !== hash &&
+        knownTrackers.some((name) => trackers(item.Tracker).includes(name)) &&
+        sameShow(title, movie) && includesSeason(title, season) && canContainFirstEpisode(title);
+    }).sort((a, b) => (Number(b.Seeders) || 0) - (Number(a.Seeders) || 0))[0];
+    return release ? {...fallback, mode: 'season', release, query: seasonReleases.includes(release) ? lookup : broaderLookup} : fallback;
+  }
+
+  function playNext(session, fullscreen) {
+    if (!session.next) return;
+    const file = fileIndex(session.next.id);
+    const key = session.hash + '-' + file;
+    nextLaunch = {key, fullscreen, expires: Date.now() + 15000};
+    const row = list?.rows.get(key);
+    if (row?.[0]?.isConnected) {
+      row.trigger('hover:enter');
+    } else {
+      saveLast(session.hash, file);
+      Lampa.Player.play({...session.next, playlist: session.playlist});
+    }
+  }
+
+  function continueSeries(session, fullscreen) {
+    const plan = session.plan;
+    if (!plan || plan.mode === 'end') return;
+    if (session.next) return playNext(session, fullscreen);
+    if (Lampa.Modal.opened()) {
+      if (list?.hash !== session.hash || list.modal?.element !== Lampa.Modal.render()?.[0]) {
+        Lampa.Noty.show('Закройте текущее окно Lampa, чтобы выбрать сезон');
+        return;
+      }
+      list.modal.back();
+    }
+    if (plan.mode === 'source') {
+      Lampa.Activity.push(seasonPage(plan.movie, plan.season));
+      return;
+    }
+    cancelAutoOpen();
+    const request = {movie: plan.movie, season: plan.season, release: plan.release, fullscreen};
+    autoOpen = request;
+    Lampa.Activity.push(plan.query);
+    trackTorrentPage(request, Lampa.Activity.active());
+  }
+
   async function pollProgress(session) {
     if (session.loading || sessions.get(session.key) !== session) return;
     session.loading = true;
     try {
-      const response = await fetch(session.status + '?t=' + Date.now(), {cache: 'no-store', credentials: 'omit'});
-      const value = await response.json();
-      if (sessions.get(session.key) !== session || !response.ok || value?.token !== session.token) return;
+      const readings = await Promise.allSettled(session.status.map(async (status) => {
+        const response = await fetch(status + '?t=' + Date.now(), {cache: 'no-store', credentials: 'omit'});
+        return response.ok ? response.json() : null;
+      }));
+      const value = readings.find((reading) => reading.status === 'fulfilled' && reading.value?.token === session.token)?.value;
+      if (sessions.get(session.key) !== session || !value) return;
       const {time, duration, final} = value;
       if (!Number.isInteger(time) || !Number.isInteger(duration) || duration < 1 || duration > 604800 ||
           time < 0 || time > duration || typeof final !== 'boolean') return;
@@ -129,6 +311,7 @@
       if (final) {
         stopSession(session);
         focusLast();
+        if (value.next_episode === true) continueSeries(session, value.fullscreen === true);
       }
     } catch {
       // The file appears after playback begins and may be replaced between reads.
@@ -138,7 +321,7 @@
     }
   }
 
-  function playMpv(event) {
+  async function playMpv(event) {
     const override = requestedPlayer || event.data?.launch_player;
     requestedPlayer = null;
     const data = event.data;
@@ -148,28 +331,35 @@
         Lampa.Storage.field('player_torrent') !== 'other' || !data.timeline?.handler) return;
 
     const player = playerPath();
-    if (!player || detectedPlayer?.value !== player.value || !detectedPlayer.ready) return;
+    if (!player || detectedPlayer?.value !== player.value || !detectedPlayer.folders?.length) return;
     const stream = torrentStream(data, hash, file);
     if (!stream) return;
     const key = hash + '-' + file;
+    const carriedWindow = nextLaunch?.key === key && nextLaunch.expires >= Date.now() ? nextLaunch.fullscreen : null;
+    nextLaunch = null;
     event.abort();
     const previous = sessions.get(key);
-    if (previous && !previous.closed) return Lampa.Noty.show('Этот файл уже открыт в mpv');
+    if (launching.has(key) || (previous && !previous.closed)) return Lampa.Noty.show('Этот файл уже открыт в mpv');
     if (previous) stopSession(previous);
+    launching.add(key);
 
     const token = crypto.randomUUID().replace(/-/g, '');
     const saved = Lampa.Timeline.view(data.timeline.hash, data.timeline);
     const start = saved.percent < 90 && Number.isFinite(saved.time)
       ? Math.min(604800, Math.max(0, Math.round(saved.time))) : 0;
     const title = Array.from(displayTitle(data).toWellFormed()).slice(0, 240).join('');
-    stream.hash = 'lampa-mpv=' + token + '&start=' + start + '&title=' + encodeURIComponent(title);
-    const args = [stream.href];
-    if (Lampa.Storage.field('player_external_fullscreen') !== false) args.push('--fullscreen');
     try {
+      const nextInSeason = nextEpisode(data, hash);
+      const info = !nextInSeason && seasonInfo(data, list?.hash === hash ? list : null);
+      const plan = nextInSeason ? {mode: '1', episode: nextInSeason} : info ? await seasonPlan(hash, info) : null;
+      stream.hash = 'lampa-mpv=' + token + '&start=' + start + (plan ? '&next=' + plan.mode : '') +
+        '&title=' + encodeURIComponent(title);
+      const args = [stream.href];
+      if (carriedWindow ?? (Lampa.Storage.field('player_external_fullscreen') !== false)) args.push('--fullscreen');
       const process = window.require('child_process').spawn(player.value, args);
       const session = {
-        key, token, timeline: data.timeline, closeReads: 0,
-        status: player.progress + key + '.json'
+        key, hash, token, plan, next: plan?.episode, playlist: data.playlist, timeline: data.timeline, closeReads: 0,
+        status: detectedPlayer.folders.map((folder) => folder + key + '.json')
       };
       sessions.set(key, session);
       session.timer = setInterval(() => pollProgress(session), 1200);
@@ -184,6 +374,8 @@
       });
     } catch {
       Lampa.Noty.show('Не удалось запустить mpv через Lampa Desktop');
+    } finally {
+      launching.delete(key);
     }
   }
 
@@ -191,17 +383,33 @@
     if (event.type === 'list_close') {
       list = null;
       listOnly = false;
+      openingSeason = null;
+      openingTrackers = null;
       return;
     }
     if (event.type === 'list_open') {
-      list = { listOnly };
+      list = {listOnly, rows: new Map(), params: event.params, modal: torrentModal, seasonStart: openingSeason,
+        trackers: openingTrackers};
       listOnly = false;
+      openingSeason = null;
+      openingTrackers = null;
       return;
     }
     const element = event.element;
     if (!element) return;
     const hash = identity(element.torrent_hash);
     if (event.type === 'render' && list && hash) {
+      if (!list.hash) {
+        list.hash = hash;
+        if (list.trackers?.length) saveReleaseValue(trackerKey, hash, list.trackers);
+      }
+      const index = fileIndex(element.id);
+      if (index) list.rows.set(hash + '-' + index, event.item);
+      if (list.seasonStart && Number(element.season) === list.seasonStart.season && Number(element.episode) === 1 &&
+          !list.seasonStart.row && index) {
+        list.seasonStart.row = event.item;
+        list.seasonStart.key = hash + '-' + index;
+      }
       const record = recent(event.params?.movie);
       const file = read(fileKey)[hash] ?? (identity(record?.torrent_hash) === hash ? record.file_id : null);
       if (file != null && String(file) === String(element.id)) list.last = event.item;
@@ -236,6 +444,15 @@
 
   function openLast(request) {
     const { movie, record } = request;
+    if (request.release) {
+      finishAutoOpen(request, () => {
+        openingSeason = request;
+        openingTrackers = trackers(request.release.Tracker);
+        Lampa.Torrent.start({...request.release, title: request.release.title || request.release.Title,
+          poster: movie.img || request.release.poster || ''}, movie);
+      });
+      return;
+    }
     if (request.row?.[0]?.isConnected) {
       finishAutoOpen(request, () => request.row.trigger('hover:enter'));
       return;
@@ -270,6 +487,12 @@
       cancelAutoOpen();
       return page !== origin;
     }
+    trackTorrentPage(request, page);
+    return true;
+  }
+
+  function trackTorrentPage(request, page) {
+    if (page?.component !== 'torrents' || !page.activity?.render) return cancelAutoOpen();
     request.page = page;
     const slide = page.activity.render(true);
     const ready = () => {
@@ -283,13 +506,16 @@
     request.observer = new MutationObserver(ready);
     request.observer.observe(slide, { attributes: true, attributeFilter: ['class'] });
     queueMicrotask(ready);
-    return true;
   }
 
   function onTorrent(event) {
+    if (event.type === 'onenter') {
+      openingTrackers = trackers(event.element?.Tracker || event.element?.tracker);
+      cancelAutoOpen();
+      return;
+    }
     const request = autoOpen;
-    if (!request) return;
-    if (event.type === 'onenter') return cancelAutoOpen();
+    if (!request || !request.record) return;
     const page = Lampa.Activity.active();
     if (event.type !== 'render' || page?.component !== 'torrents' ||
         (request.page && request.page !== page) || request.row) return;
@@ -340,6 +566,9 @@
     Lampa.Listener.follow('full', onFull);
     Lampa.Modal.listener.follow('fullshow', function (event) {
       const modal = event.html?.[0];
+      if (modal && typeof event.active?.onBack === 'function') {
+        torrentModal = {element: modal, back: event.active.onBack};
+      }
       if (!openingAutoTorrent || !modal || typeof event.active?.onBack !== 'function') return;
       modal.addEventListener('mousedown', function (mouse) {
         if (mouse.button !== 0 || mouse.target.closest('.modal__content') ||
@@ -353,6 +582,21 @@
       if (!list || !event.new_html?.hasClass('torrent-files')) return;
       if (list.listOnly && event.new_html.find('.torrent-serial__progress').length) {
         Lampa.Keypad.listener.send('keydown', { code: 0, event: new Event('keydown') });
+      }
+      const readyList = list;
+      const start = readyList.seasonStart;
+      if (start) {
+        readyList.seasonStart = null;
+        setTimeout(() => {
+          if (list !== readyList || Lampa.Modal.render()?.[0] !== readyList.modal?.element) return;
+          if (!start.row?.[0]?.isConnected) {
+            readyList.modal.back();
+            Lampa.Noty.show('В раздаче не найдена первая серия следующего сезона');
+            return;
+          }
+          nextLaunch = {key: start.key, fullscreen: start.fullscreen, expires: Date.now() + 15000};
+          start.row.trigger('hover:enter');
+        }, 0);
       }
       setTimeout(focusLast, 0);
     });
